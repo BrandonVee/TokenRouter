@@ -138,7 +138,46 @@ func TestForwardResponses_DeepSeekReasoningOnlyStreamProducesVisibleText(t *test
 	require.Contains(t, rec.Body.String(), "event: response.output_text.delta")
 	require.Contains(t, rec.Body.String(), `"delta":"visible fallback"`)
 	require.Contains(t, rec.Body.String(), `"status":"incomplete"`)
+	require.Contains(t, rec.Body.String(), "event: response.incomplete")
+	require.NotContains(t, rec.Body.String(), "event: response.completed")
 	require.Contains(t, rec.Body.String(), "data: [DONE]")
+}
+
+func TestForwardResponses_ChatFallbackStreamTermination(t *testing.T) {
+	const first = "data: " + `{"choices":[{"delta":{"content":"partial"}}]}` + "\n\n"
+	for _, tc := range []struct {
+		name     string
+		tail     string
+		complete bool
+	}{
+		{"提前结束", "", false},
+		{"上游流内错误", "data: " + `{"error":{"message":"overloaded"}}` + "\n\ndata: [DONE]\n\n", false},
+		{"损坏分片", "data: {\n\ndata: [DONE]\n\n", false},
+		{"只返回结束原因", "data: " + `{"choices":[{"delta":{},"finish_reason":"stop"}]}` + "\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-5.4","input":"hello","stream":true}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(first + tc.tail)),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+			_, err := svc.Forward(context.Background(), c, forceChatResponsesFallbackAccount(), body)
+			require.Contains(t, rec.Body.String(), "partial")
+			if tc.complete {
+				require.NoError(t, err)
+				require.Contains(t, rec.Body.String(), "event: response.completed")
+			} else {
+				require.Error(t, err)
+				require.NotContains(t, rec.Body.String(), "event: response.completed")
+				require.NotContains(t, rec.Body.String(), "data: [DONE]")
+			}
+		})
+	}
 }
 
 func TestForwardResponses_AutoSupportedAccountStillUsesResponsesEndpoint(t *testing.T) {

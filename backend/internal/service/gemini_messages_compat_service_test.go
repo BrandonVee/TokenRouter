@@ -1025,16 +1025,14 @@ func TestExtractGeminiUsage(t *testing.T) {
 			wantNil: true,
 		},
 		{
-			// gjson 对 null 返回 Exists()=true，因此函数不会返回 nil，
-			// 而是返回全零的 ClaudeUsage。
-			name:    "null usageMetadata — gjson Exists 为 true",
+			name:    "空用量不覆盖先前计数",
 			input:   `{"usageMetadata":null}`,
-			wantNil: false,
-			wantUsage: &ClaudeUsage{
-				InputTokens:          0,
-				OutputTokens:         0,
-				CacheReadInputTokens: 0,
-			},
+			wantNil: true,
+		},
+		{
+			name:    "只有元数据没有计数",
+			input:   `{"usageMetadata":{"trafficType":"ON_DEMAND"}}`,
+			wantNil: true,
 		},
 		{
 			name:    "零值字段",

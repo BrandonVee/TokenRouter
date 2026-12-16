@@ -701,6 +701,10 @@ func parseClaudeUsageFromSSEEvent(data string, usage *ClaudeUsage) {
 				usage.Speed = speed
 			}
 			usage.InputTokens = int(msgUsage.Get("input_tokens").Int())
+			// 透传与普通 Messages 解析共用累计用量语义。
+			if output := msgUsage.Get("output_tokens").Int(); output > 0 {
+				usage.OutputTokens = int(output)
+			}
 			usage.CacheCreationInputTokens = int(msgUsage.Get("cache_creation_input_tokens").Int())
 			usage.CacheReadInputTokens = int(msgUsage.Get("cache_read_input_tokens").Int())
 

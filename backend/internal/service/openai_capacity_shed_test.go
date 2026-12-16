@@ -84,6 +84,27 @@ func TestStreamFailedEventCapacityShedRetriesOnSameAccount(t *testing.T) {
 	))
 }
 
+func TestAPIKeyCapacityShedRetryBudget(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	account := &Account{ID: 7, Type: AccountTypeAPIKey, Platform: PlatformOpenAI}
+	payload := []byte(`{"response":{"error":{"code":"server_is_overloaded","headers":{"retry-after-ms":"2500"}}}}`)
+	for _, tc := range []struct {
+		retryAfter string
+		retry      bool
+		delay      time.Duration
+	}{
+		{"", true, 2500 * time.Millisecond},
+		{"8", true, 8 * time.Second},
+		{"30", false, 0},
+	} {
+		headers := http.Header{"Retry-After": {tc.retryAfter}}
+		err := svc.newOpenAIStreamPolicyFailoverError(nil, account, false, "rid", headers, http.StatusServiceUnavailable, payload, "overloaded", true)
+		require.Equal(t, tc.retry, err.RetryableOnSameAccount)
+		require.Equal(t, tc.delay, err.SameAccountRetryDelay)
+		require.True(t, err.ShouldRetryNextAccount())
+	}
+}
+
 // 上游降载的真实序列是「event: error → event: response.failed」。error 帧不算
 // 客户端输出：若把它当首输出 flush，clientOutputStarted 被固化，随后的 failed
 // 事件就进不了 pre-output failover 分支，只能把致命错误原样转发给客户端。

@@ -68,6 +68,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	// 用户提示词替换必须早于模型解析、内容审计和会话 hash，确保后续链路看到同一份请求体。
+	body = service.NormalizeCodexAgentContext(body)
 	body = h.gatewayService.ApplyUserPromptReplacement(c.Request.Context(), body, "openai_responses")
 
 	// Extract model and stream using gjson (like OpenAI handler)

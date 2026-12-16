@@ -320,6 +320,22 @@ func TestResponsesToAnthropic_ToolUse(t *testing.T) {
 	assert.JSONEq(t, `{"city":"NYC"}`, string(anth.Content[1].Input))
 }
 
+func TestResponsesToAnthropic_BufferedToolInputStaysSerializable(t *testing.T) {
+	resp := ResponsesToAnthropic(&ResponsesResponse{
+		Status:            "incomplete",
+		IncompleteDetails: &ResponsesIncompleteDetails{Reason: "max_output_tokens"},
+		Output: []ResponsesOutput{
+			{Type: "function_call", CallID: "call_1", Name: "lookup", Arguments: `{"id":`},
+			{Type: "custom_tool_call", CallID: "call_2", Name: "custom", Input: "line 1\nline 2"},
+		},
+	}, "model")
+	require.Len(t, resp.Content, 2)
+	require.JSONEq(t, "{}", string(resp.Content[0].Input))
+	require.JSONEq(t, `{"input":"line 1\nline 2"}`, string(resp.Content[1].Input))
+	_, err := json.Marshal(resp)
+	require.NoError(t, err)
+}
+
 func TestResponsesToAnthropic_ToolUseStopReasonDoesNotDependOnLastBlock(t *testing.T) {
 	resp := &ResponsesResponse{
 		ID:     "resp_tool_then_text",

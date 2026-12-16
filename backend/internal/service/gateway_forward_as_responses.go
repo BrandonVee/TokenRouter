@@ -175,8 +175,8 @@ func (s *GatewayService) ForwardAsResponses(
 			}
 		}
 
-		// Non-failover error: return Responses-formatted error to client
-		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		status, code, message := resolveCompatUpstreamError(c, account, resp, respBody, upstreamMsg)
+		writeResponsesError(c, status, code, message)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 

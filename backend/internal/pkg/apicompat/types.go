@@ -282,7 +282,8 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 	type alias ResponsesInputItem
 	var wire struct {
 		*alias
-		Output json.RawMessage `json:"output"`
+		Arguments json.RawMessage `json:"arguments"`
+		Output    json.RawMessage `json:"output"`
 	}
 
 	*i = ResponsesInputItem{}
@@ -291,6 +292,7 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	i.Arguments = decodeToolArguments(wire.Arguments)
 	output := bytes.TrimSpace(wire.Output)
 	if len(output) == 0 || bytes.Equal(output, []byte("null")) {
 		return nil
@@ -425,52 +427,19 @@ func (o ResponsesOutput) MarshalJSON() ([]byte, error) {
 	return json.Marshal(responsesOutputAlias(o))
 }
 
-// UnmarshalJSON 同时接受普通 function call 的字符串参数和 tool_search_call 的
-// 对象参数。桥接层内部统一存储字符串，因此对象参数会保留为原始 JSON 文本。
+// UnmarshalJSON 将兼容上游返回的对象参数和标准字符串参数统一为内部字符串。
 func (o *ResponsesOutput) UnmarshalJSON(data []byte) error {
-	type responsesOutputAlias ResponsesOutput
-
-	var kind struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &kind); err != nil {
+	type alias ResponsesOutput
+	var decoded alias
+	wire := struct {
+		*alias
+		Arguments json.RawMessage `json:"arguments"`
+	}{alias: &decoded}
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	if kind.Type != "tool_search_call" {
-		var decoded responsesOutputAlias
-		if err := json.Unmarshal(data, &decoded); err != nil {
-			return err
-		}
-		*o = ResponsesOutput(decoded)
-		return nil
-	}
-
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	arguments, hasArguments := fields["arguments"]
-	delete(fields, "arguments")
-	normalized, err := json.Marshal(fields)
-	if err != nil {
-		return err
-	}
-
-	var decoded responsesOutputAlias
-	if err := json.Unmarshal(normalized, &decoded); err != nil {
-		return err
-	}
+	decoded.Arguments = decodeToolArguments(wire.Arguments)
 	*o = ResponsesOutput(decoded)
-	if !hasArguments || string(arguments) == "null" {
-		return nil
-	}
-
-	var argumentString string
-	if err := json.Unmarshal(arguments, &argumentString); err == nil {
-		o.Arguments = argumentString
-	} else {
-		o.Arguments = string(arguments)
-	}
 	return nil
 }
 
@@ -742,18 +711,20 @@ func (c *ChatFunctionCall) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	c.Name = raw.Name
-	arguments := bytes.TrimSpace(raw.Arguments)
-	if len(arguments) == 0 || string(arguments) == "null" {
-		c.Arguments = ""
-		return nil
-	}
-	var text string
-	if err := json.Unmarshal(arguments, &text); err == nil {
-		c.Arguments = text
-		return nil
-	}
-	c.Arguments = string(arguments)
+	c.Arguments = decodeToolArguments(raw.Arguments)
 	return nil
+}
+
+// decodeToolArguments 兼容字符串分片和对象形式的工具参数，保留原始数值精度。
+func decodeToolArguments(raw json.RawMessage) string {
+	arguments := bytes.TrimSpace(raw)
+	if len(arguments) == 0 || bytes.Equal(arguments, []byte("null")) {
+		return ""
+	}
+	if arguments[0] == '"' {
+		return rawString(arguments)
+	}
+	return string(arguments)
 }
 
 // ChatCompletionsResponse is the non-streaming response from POST /v1/chat/completions.

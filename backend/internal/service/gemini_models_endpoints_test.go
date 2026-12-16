@@ -79,6 +79,22 @@ func TestSelectAccountForModelsEndpoints_PrefersAPIKeyOverVertex(t *testing.T) {
 	require.Equal(t, int64(19), account.ID)
 }
 
+func TestForwardListModelsPage_EncodesAPIKeyPagination(t *testing.T) {
+	upstream := &httpUpstreamRecorder{resp: vertexModelsJSONResponse(http.StatusOK, `{"models":[],"nextPageToken":"next"}`)}
+	svc := newGeminiModelsEndpointsTestService(nil, upstream)
+	account := &Account{Type: AccountTypeAPIKey, Platform: PlatformGemini, Credentials: map[string]any{"api_key": "upstream-key"}}
+
+	result, err := svc.ForwardListModelsPage(context.Background(), account, "10", "opaque+token&key=other")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, result.StatusCode)
+	require.Equal(t, "/v1beta/models", upstream.lastReq.URL.Path)
+	require.Equal(t, "10", upstream.lastReq.URL.Query().Get("pageSize"))
+	require.Equal(t, "opaque+token&key=other", upstream.lastReq.URL.Query().Get("pageToken"))
+	require.False(t, upstream.lastReq.URL.Query().Has("key"))
+	require.Equal(t, "upstream-key", upstream.lastReq.Header.Get("x-goog-api-key"))
+	require.Contains(t, string(result.Body), `"nextPageToken":"next"`)
+}
+
 func TestForwardListModels_VertexServiceAccountReturnsAIStudioFormat(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		vertexModelsJSONResponse(http.StatusOK, `{"publisherModels":[

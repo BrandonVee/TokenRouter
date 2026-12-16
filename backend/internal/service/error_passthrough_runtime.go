@@ -1,6 +1,10 @@
 package service
 
-import "github.com/gin-gonic/gin"
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+)
 
 const errorPassthroughServiceContextKey = "error_passthrough_service"
 
@@ -69,4 +73,25 @@ func applyErrorPassthroughRule(
 	// 与现有 failover 场景保持一致：命中规则时统一返回 upstream_error。
 	errType = "upstream_error"
 	return status, errType, errMsg, true
+}
+
+// resolveCompatUpstreamError 处理协议桥接无法再切号的最终上游错误，保留原状态用于运维诊断。
+func resolveCompatUpstreamError(c *gin.Context, account *Account, resp *http.Response, body []byte, message string) (int, string, string) {
+	setOpsUpstreamError(c, resp.StatusCode, message, "")
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		Platform:           account.Platform,
+		AccountID:          account.ID,
+		AccountName:        account.Name,
+		UpstreamStatusCode: resp.StatusCode,
+		UpstreamRequestID:  resp.Header.Get("x-request-id"),
+		Kind:               "http_error",
+		Message:            message,
+	})
+	defaultStatus, defaultMessage := http.StatusBadGateway, "Upstream request failed"
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		defaultStatus, defaultMessage = resp.StatusCode, message
+	}
+	status, code, clientMessage, _ := applyErrorPassthroughRule(c, account.Platform, resp.StatusCode, body, defaultStatus, "server_error", defaultMessage)
+	return status, code, clientMessage
 }

@@ -117,6 +117,10 @@ func (h *QoderGatewayHandler) handle(c *gin.Context, endpoint qoderEndpoint) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body", endpoint)
 		return
 	}
+	if endpoint == qoderEndpointResponses {
+		// 在工具配对前保留 Codex 附带的任务和外部上下文，避免被当作孤儿结果删除。
+		body = service.NormalizeCodexAgentContext(body)
+	}
 	prepareQoderRequestContext(c, body, endpoint)
 	modelResult := gjson.GetBytes(body, "model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || strings.TrimSpace(modelResult.String()) == "" {

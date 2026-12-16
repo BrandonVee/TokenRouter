@@ -238,6 +238,24 @@ func TestIsModelRateLimited(t *testing.T) {
 	}
 }
 
+func TestOpenAIAPIKeyPassthroughUsesForwardedModelForCooldown(t *testing.T) {
+	account := &Account{
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"model_mapping": map[string]any{"relay-alias": "mapped-model"}},
+		Extra: map[string]any{
+			"openai_passthrough": true,
+			modelRateLimitsKey: map[string]any{
+				"relay-alias": map[string]any{"rate_limit_reset_at": time.Now().Add(time.Minute).Format(time.RFC3339)},
+			},
+		},
+	}
+	ctx := context.Background()
+	require.Equal(t, "relay-alias", openAIPassthroughErrorModel(account, "relay-alias"))
+	require.False(t, account.isModelRateLimitedWithContext(ctx, "relay-alias"))
+	require.True(t, account.isModelRateLimitedWithContext(WithOpenAIHTTPPassthroughRouting(ctx), "relay-alias"))
+}
+
 func TestIsModelRateLimited_OpenAIImageGenerationIntentBlocksTextModelImageTool(t *testing.T) {
 	future := time.Now().Add(10 * time.Minute).Format(time.RFC3339)
 	account := &Account{

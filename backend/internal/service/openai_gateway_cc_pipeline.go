@@ -16,6 +16,7 @@ import (
 	"github.com/BrandonVee/TokenRouter/internal/pkg/logger"
 	"github.com/BrandonVee/TokenRouter/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -267,6 +268,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
 	var st ccStreamScanState
+	var sawFinish bool
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 	for scanner.Scan() {
@@ -289,13 +291,24 @@ func (s *OpenAIGatewayService) scanCCStream(
 			mergeOpenAIChatStreamUsage(&st.Usage, *chunkUsage)
 		}
 
+		// 部分兼容上游在 HTTP 200 的流内返回错误，不能当作空 chunk 合成成功终态。
+		if upstreamErr := gjson.Get(payload, "error"); upstreamErr.Exists() && upstreamErr.Type != gjson.Null {
+			st.Err = errors.New("chat completions stream returned an error event")
+			return st
+		}
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",
 				zap.Error(err),
 				zap.String("request_id", requestID),
 			)
-			continue
+			st.Err = fmt.Errorf("invalid chat completions stream chunk: %w", err)
+			return st
+		}
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				sawFinish = true
+			}
 		}
 		if chunkUsage != nil {
 			// 协议转换和实际结算共用合并结果，避免末尾空快照让下游再次收到零用量。
@@ -328,6 +341,9 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 		}
 		st.Err = err
+	} else if !st.SawDone && !sawFinish {
+		// 允许仅用 finish_reason 收尾的兼容上游，普通 EOF 不能掩盖中途断流。
+		st.Err = io.ErrUnexpectedEOF
 	}
 	return st
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -20,6 +21,9 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// 异步读取 panic 属于本地错误，避免误记为上游账号故障并触发重复请求。
+var errOpenAISSEReaderPanic = errors.New("openai SSE reader panicked")
 
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
@@ -407,6 +411,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			result, err := finalizeStream()
 			return result, err, true
 		}
+		if errors.Is(scanErr, errOpenAISSEReaderPanic) {
+			return resultWithUsage(), scanErr, true
+		}
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
 		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
@@ -600,8 +607,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if startsClientOutput && !openAIStreamEventTypeIsTerminal(eventType) {
 				responsesSemanticOutputSeen = true
 			}
-			// 仅有 created 与空 completed 的 OpenAI Responses 流属于上游静默拒绝；
-			// 在客户端尚未收到内容时切换账号，避免把它记录成 0/0 成功请求。
+			// 终态只有思考项或没有输出时，在客户端尚未收到内容的情况下允许切号。
 			if account != nil && account.Platform == PlatformOpenAI &&
 				(eventType == "response.completed" || eventType == "response.done") &&
 				!sawFailedEvent && !responsesSemanticOutputSeen && !clientOutputStarted &&
@@ -738,6 +744,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	go func(scanBuf *sseScannerBuf64K) {
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
+		// 先报告读取异常，再关闭事件通道，已收到的终态和用量仍可正常结算。
+		defer func() {
+			if recover() != nil {
+				logger.LegacyPrintf("service.openai_gateway", "OpenAI SSE reader panic:\n%s", debug.Stack())
+				_ = sendEvent(scanEvent{err: errOpenAISSEReaderPanic})
+			}
+		}()
 		for documentScanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			if !sendEvent(scanEvent{line: documentScanner.Text()}) {
@@ -1112,27 +1125,41 @@ func extractOpenAIUsageFromJSONBytes(body []byte) (OpenAIUsage, bool) {
 	return OpenAIUsage{}, false
 }
 
-// openAIResponsesCompletedEventIsEmpty 判断 Responses 终态是否既无用量、错误，也无输出项。
-// 同时检查此前累计的用量，避免把 usage 位于更早事件的合法响应误判为静默拒绝。
+// openAIResponsesCompletedEventIsEmpty 优先检查终态输出，只有思考项时用量不能代表有回复。
+// 简化终态没有输出项时，保留上游在前序事件报告用量的兼容行为。
 func openAIResponsesCompletedEventIsEmpty(data []byte, usage *OpenAIUsage) bool {
 	if len(data) == 0 || !gjson.ValidBytes(data) {
 		return false
+	}
+	root := parseRawJSONView(data)
+	for _, path := range [...]string{"error", "response.error"} {
+		value := root.Get(path)
+		if value.Type != gjson.Null && !(value.IsObject() && len(value.Map()) == 0) &&
+			!(value.Type == gjson.String && strings.TrimSpace(value.Str) == "") {
+			return false
+		}
+	}
+	for _, path := range [...]string{"response.output", "output"} {
+		output := root.Get(path)
+		if !output.IsArray() {
+			continue
+		}
+		hasItems, hasProduct := false, false
+		output.ForEach(func(_, item gjson.Result) bool {
+			hasItems = true
+			hasProduct = item.Get("type").String() != "reasoning"
+			return !hasProduct
+		})
+		if hasItems {
+			return !hasProduct
+		}
 	}
 	if usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0 ||
 		usage.ImageInputTokens > 0 || usage.ImageOutputTokens > 0 ||
 		usage.CacheCreationInputTokens > 0 || usage.CacheReadInputTokens > 0) {
 		return false
 	}
-	if gjson.GetBytes(data, "usage").Exists() || gjson.GetBytes(data, "response.usage").Exists() {
-		return false
-	}
-	if gjson.GetBytes(data, "error").Exists() || gjson.GetBytes(data, "response.error").Exists() {
-		return false
-	}
-	if output := gjson.GetBytes(data, "response.output"); output.Exists() && output.IsArray() && len(output.Array()) > 0 {
-		return false
-	}
-	return true
+	return !root.Get("usage").Exists() && !root.Get("response.usage").Exists()
 }
 
 // mergeHostedImageGenToolUsage 补齐 hosted image_generation 工具独立返回的图片 token。
@@ -1259,10 +1286,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		return nil, err
 	}
 
-	// Detect SSE responses for ALL account types via Content-Type header.
-	// Some OpenAI-compatible upstreams (including other sub2api instances)
-	// may return SSE even when stream=false was requested.
-	if isEventStreamResponse(resp.Header) {
+	// 兼容中转可能把普通 JSON 标成 SSE，以正文判定实际协议，保留 JSON 用量。
+	declaresSSE := isEventStreamResponse(resp.Header)
+	if declaresSSE && !gjson.ValidBytes(body) {
 		return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
 	}
 	// SSE framing 要求 data:/event: 字段位于物理行首。直接搜索整个 body 会误命中
@@ -1274,7 +1300,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	// This heuristic is NOT applied to API-key accounts to avoid false
 	// positives on JSON responses that coincidentally contain "data:" or
 	// "event:" in their text content.
-	if account.Type == AccountTypeOAuth && bodyLooksLikeSSE {
+	if account != nil && account.Type == AccountTypeOAuth && bodyLooksLikeSSE {
 		return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
 	}
 	if account != nil && account.IsGrok() && isOpenAIResponsesCompactPath(c) {
@@ -1286,7 +1312,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 
 	usageValue, usageOK := extractOpenAIUsageFromJSONBytes(body)
 	if !usageOK {
-		if bodyLooksLikeSSE {
+		if bodyLooksLikeSSE || declaresSSE {
 			return s.handleSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
 		}
 		return nil, fmt.Errorf("parse response: invalid json response")
@@ -1313,6 +1339,10 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 		if upstreamType := resp.Header.Get("Content-Type"); upstreamType != "" {
 			contentType = upstreamType
 		}
+	}
+	if declaresSSE {
+		contentType = "application/json"
+		c.Writer.Header().Set("Content-Type", contentType)
 	}
 
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {

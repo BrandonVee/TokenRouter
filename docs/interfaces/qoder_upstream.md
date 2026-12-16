@@ -33,6 +33,8 @@ Qoder 分组支持 Anthropic Messages、OpenAI Responses 和 Chat Completions，
 
 协议开关不改变 Qoder 站点、模型路由、思考控制或账号资格。Responses 子路径和 WebSocket 仍不属于 Qoder 能力，即使 Responses 协议已启用也不会开放。
 
+Qoder 的 HTTP Responses 入口与 [OpenAI 入口](openai_upstream.md#openai_protocol_dispatch) 共用 Codex 上下文转换。先将独立上下文和符合格式的任务信封恢复为用户消息，再执行工具调用配对，避免丢失任务正文。
+
 ## 模型别名与映射
 
 国际站公开别名：

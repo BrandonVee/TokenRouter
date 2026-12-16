@@ -459,6 +459,11 @@ func TestChatCompletionsToResponses_ResponseFormatJsonSchema(t *testing.T) {
 	}`, string(resp.Text.Format))
 }
 
+func TestChatSchemaOmittedStrictStaysOptional(t *testing.T) {
+	format := chatResponseFormatToResponsesTextFormat(json.RawMessage(`{"type":"json_schema","json_schema":{"name":"answer","schema":{"type":"object"}}}`))
+	require.JSONEq(t, `{"type":"json_schema","name":"answer","schema":{"type":"object"},"strict":false}`, string(format))
+}
+
 func TestChatCompletionsToResponses_RejectsUltraReasoningEffort(t *testing.T) {
 	req := &ChatCompletionsRequest{
 		Model:           "gpt-5.6-sol",

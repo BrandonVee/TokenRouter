@@ -141,6 +141,10 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 				Type:         "enabled",
 				BudgetTokens: defaultThinkingBudget(effort),
 			}
+			// Anthropic 要求总输出上限高于思考预算，另留 1000 token 给回复正文。
+			if out.MaxTokens <= out.Thinking.BudgetTokens {
+				out.MaxTokens = out.Thinking.BudgetTokens + 1000
+			}
 		}
 	}
 

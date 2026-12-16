@@ -75,4 +75,27 @@ func TestBufferedResponseAccumulator_CodexEvents(t *testing.T) {
 		Delta: "raw-reasoning",
 	})
 	require.True(t, acc.HasContent())
+	output := acc.BuildOutput()
+	require.Len(t, output, 2)
+	require.Equal(t, "custom_tool_call", output[1].Type)
+	require.Equal(t, "patch-body", output[1].Input)
+	chat := ResponsesToChatCompletions(&ResponsesResponse{Output: output}, "model")
+	require.Equal(t, "patch-body", chat.Choices[0].Message.ToolCalls[0].Function.Arguments)
+}
+
+func TestBufferedResponseAccumulator_InterleavedCallsAndReorderedOutput(t *testing.T) {
+	acc := NewBufferedResponseAccumulator()
+	// 第二个调用打开时，第一个调用的参数缓冲已经写过，后面还要继续写入。
+	acc.ProcessEvent(&ResponsesStreamEvent{Type: "response.output_item.added", Item: &ResponsesOutput{Type: "function_call", CallID: "a", Name: "lookup"}})
+	acc.ProcessEvent(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", Delta: `{"a":`})
+	acc.ProcessEvent(&ResponsesStreamEvent{Type: "response.output_item.added", OutputIndex: 1, Item: &ResponsesOutput{Type: "function_call", CallID: "b", Name: "lookup"}})
+	acc.ProcessEvent(&ResponsesStreamEvent{Type: "response.function_call_arguments.done", OutputIndex: 1, Arguments: `{"b":2}`})
+	acc.ProcessEvent(&ResponsesStreamEvent{Type: "response.function_call_arguments.delta", Delta: "1}"})
+	resp := &ResponsesResponse{Output: []ResponsesOutput{
+		{Type: "function_call", CallID: "b"},
+		{Type: "function_call", CallID: "a"},
+	}}
+	acc.SupplementResponseOutput(resp)
+	require.JSONEq(t, `{"b":2}`, resp.Output[0].Arguments)
+	require.JSONEq(t, `{"a":1}`, resp.Output[1].Arguments)
 }

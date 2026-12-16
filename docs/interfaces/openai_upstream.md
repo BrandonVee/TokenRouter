@@ -45,11 +45,19 @@ OpenAI 平台拥有以下正式协议族：
 
 OpenAI 分组支持 Messages、Responses 和 Chat，新建时默认启用 Responses 与 Chat；三项都可关闭。已有分组迁移时仅在旧 `allow_messages_dispatch` 开启时加入 Messages。该旧字段只作为 Messages 的弃用兼容镜像，专用 `messages_dispatch_model_config` 仍只负责 Claude 到 GPT 模型映射；系列和精确映射都只在目标值非空时生效，全部留空时不执行分组层模型映射。Responses WebSocket 是 OpenAI/Grok 的原生传输能力，不因其它平台启用兼容 Responses 而开放。
 
+HTTP Responses 在提示词替换、内容审核和工具校验前，将 Codex Desktop 发来的独立 `namespace: "agent"`、省略 `call_id` 或其值为空白字符串的文本 `function_call_output` 转为同位置的用户消息。已知快照继续校验格式，新上下文名称按安全字符集生成标签，其它名称使用 `<external_agent_context>`。对于 `codex_app.automation_update` 和 `codex_app`、`codex_tui` 下的 `create_thread`、`send_message_to_thread`，仅在没有调用 ID 且自动化任务、心跳或委派信封校验通过时，按用户消息传递原文。带有效 `call_id` 的工具结果维持原有配对规则；OpenAI HTTP 入口上的 `previous_response_id` 续接要求 WebSocket v2。
+
 OpenAI 兼容非流式响应的 usage 按 `usage`、`response.usage`、`data.usage`、`data.response.usage` 的顺序解析；前两条原生路径优先于 Cline 等兼容上游使用的 `data` envelope。同层的 hosted image usage 必须随对应路径读取，不能把不同 envelope 的 token 与图片用量混合。
+
+非流式请求收到标记为 `text/event-stream` 的完整 JSON 时，若正文带可解析的 usage，按 JSON 返回并纠正响应类型。Responses 流终态只有 reasoning 项且客户端尚未收到输出时，网关按空输出处理并允许故障转移，即使上游已报告用量。异步 SSE 读取异常按本地错误收尾；已收到完整终态时继续返回已采集的结果。
 
 Responses 完整响应和 SSE 的 message item 共用序列化：`content` 保持数组，`output_text` 显式保留空文本及 `annotations` / `logprobs` 数组，拒绝分片使用 `refusal` 字段。Responses 非流式响应转换到 Chat Completions 或 Anthropic 时，优先读取 reasoning 的可见 `summary_text`；摘要为空才回退到 `content[].reasoning_text`，同时保留 Anthropic thinking 签名，不重复拼接两种载体。
 
 终态 output 存在但正文为空或纯空白时，缓冲转换器会用已收到的文本 delta 补齐，正常终态正文仍优先；拒绝 delta 和完整工具参数也在重建时保留。普通函数调用的 `encrypted_function_args` 按原始 JSON 作为不透明元数据通过消息项、流事件和历史回放，不能丢弃或当作可见工具参数解释。工具参数与思考签名累积使用可增长缓冲，避免小分片反复复制整个前缀；fork 的交错工具调用仍按完整内容块顺序收尾。Anthropic 显式 `thinking.type=disabled` 在转换到 OpenAI 时优先于强度字段，模型专属推理限制继续校验。
+
+Chat Completions 上游桥接 Responses 或 Messages 时，工具分片按显式 `index` 聚合，缺失时按调用 ID 区分并行工具，只有参数的分片接续最近的调用。Responses 终态复用每个 `output_item.done` 的 ID 和位置。`finish_reason=length` 以 `response.incomplete` 结束并注明 `max_output_tokens`。收到流内错误或损坏的 JSON 分片时终止转换，流结束时若同时缺少 `[DONE]` 和 `finish_reason`，按断流处理。
+
+Responses 工具参数接受 JSON 字符串和对象。降级到 Chat 时，调用和结果之间的 assistant 说明并入工具调用消息。反向桥接的非流式响应需要从分片补齐时，优先按调用 ID 关联，保留自定义工具的 `input` 和函数工具的 `arguments`。Chat 的结构化输出转换到 Responses 时，省略的 `json_schema.strict` 显式设为 `false`。
 
 Chat Completions SSE 也按上述路径提取用量，各 token 桶保留最新的非零累计快照：重复事件不相加，末尾空、全零或只含输出的局部快照不能清除此前的输入和缓存用量。直通 Chat 的响应体继续透传；桥接到 Responses/Messages 时，终态用量和结算使用同一份合并结果。
 
@@ -139,6 +147,10 @@ OAuth Images 通过 Responses 主控模型调用独立的 `image_generation` 工
 OpenAI 是通用高级调度器的能力适配者之一，而不是该调度器的全局所有者。只有最终目标 Group 的 `scheduler_type=advanced` 时，OpenAI 路径才在共同 active/schedulable、分组、模型、限流和并发硬过滤后使用通用 Top-K 评分；`basic` 保留原有默认选择路径。高级分组可用稀疏 `advanced_scheduler_overrides` 覆盖全局 Top-K、评分权重和粘性开关，未设置字段继续继承网关设置。高级分组还会考虑所需 transport/capability、账号优先级、负载、排队、错误率、近期延迟、配额余量和粘性上下文。previous response、WebSocket 会话和显式 session 可约束账号复用；只有策略允许时才能迁移。
 
 OpenAI 专属能力只在账号和请求具备对应条件时加入候选或分数：Responses transport、WebSocket、旧版 Compact、previous response、订阅优先和 Codex 额度余量都不会排除缺失这类可选信号的普通账号。OAuth 5 小时、7 天等上游窗口和自动暂停仍由 OpenAI 设置及账号运行状态控制，不随高级调度器通用化而迁移到其它平台。
+
+单凭据 API Key 在首输出前收到 `server_is_overloaded` 或 `slow_down` 流内降载错误时，按响应头或错误事件中的 `Retry-After`、`Retry-After-Ms` 确定同号退避下限。上游建议等待超过 8 秒时直接进入切号流程。池模式沿用账号自身的重试策略。
+
+OpenAI API Key 的 HTTP 自动透传按出站正文实际发送的模型记录模型级冷却；选号检查实际模型，也接受尚未过期的旧映射名冷却记录。
 
 OAuth 账号的 5 小时、7 天等上游窗口和重置时间保存在账号运行状态中，可触发临时限流或自动暂停；API Key endpoint capability 仍可独立探测。OpenAI 不再采集上游站点声明倍率，也不按该值进行低倍率优先或高级评分。账户本地 `rate_multiplier` 和渠道上游计费模型来源继续用于 TokenRouter 结算，但都不是用户余额、订阅、Key 限额或用户平台额度。
 

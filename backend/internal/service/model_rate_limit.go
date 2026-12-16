@@ -90,6 +90,12 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 			keys = append(keys, antigravityGeminiModelRateLimitKey)
 		}
 	case PlatformOpenAI:
+		// API Key HTTP 透传跳过账号模型映射。兼查旧记录使用的映射名，直到旧冷却自然过期。
+		if a.Type == AccountTypeAPIKey && a.IsOpenAIPassthroughEnabled() && openAIHTTPPassthroughRoutingFromContext(ctx) {
+			if forwardedModel := strings.TrimSpace(requestedModel); forwardedModel != "" && forwardedModel != modelKey {
+				keys = append(keys, forwardedModel)
+			}
+		}
 		if openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) && modelKey != openAIImageGenerationRateLimitKey {
 			keys = append(keys, openAIImageGenerationRateLimitKey)
 		}

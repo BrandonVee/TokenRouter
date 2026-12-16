@@ -414,15 +414,11 @@ func chatMessageToAnthropicBlocks(message ChatMessage) []AnthropicContentBlock {
 	}
 
 	for _, toolCall := range message.ToolCalls {
-		arguments := toolCall.Function.Arguments
-		if strings.TrimSpace(arguments) == "" {
-			arguments = "{}"
-		}
 		blocks = append(blocks, AnthropicContentBlock{
 			Type:  "tool_use",
 			ID:    fromResponsesCallID(toolCall.ID),
 			Name:  toolCall.Function.Name,
-			Input: sanitizeAnthropicToolUseInput(toolCall.Function.Name, arguments),
+			Input: bufferedAnthropicToolInput("function_call", toolCall.Function.Name, toolCall.Function.Arguments),
 		})
 	}
 
@@ -500,6 +496,7 @@ type ChatCompletionsToAnthropicStreamState struct {
 
 	// 工具调用按上游 index 聚合。Chat Completions 允许多个工具的参数分片交错到达，
 	// Anthropic 内容块则必须在 stop 前收到全部 delta，因此统一在流收尾时顺序输出。
+	toolSlots             ChatToolCallSlots
 	toolCalls             map[int]*ChatToolCall
 	toolArgumentFragments map[int][]string
 
@@ -690,10 +687,7 @@ func bufferCCAnthropicToolCall(state *ChatCompletionsToAnthropicStreamState, too
 	if state == nil || toolCall == nil {
 		return
 	}
-	idx := 0
-	if toolCall.Index != nil {
-		idx = *toolCall.Index
-	}
+	idx := state.toolSlots.Resolve(*toolCall)
 
 	stored, ok := state.toolCalls[idx]
 	if !ok {

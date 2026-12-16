@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -456,6 +457,7 @@ type openAIChatCompletionsStreamAccumulator struct {
 	content        strings.Builder
 	reasoning      strings.Builder
 	toolCalls      map[int]*apicompat.ChatToolCall
+	toolSlots      apicompat.ChatToolCallSlots
 	finishReason   string
 	systemFP       string
 	serviceTier    string
@@ -509,10 +511,7 @@ func (a *openAIChatCompletionsStreamAccumulator) ObservePayload(payload string) 
 			_, _ = a.reasoning.WriteString(*reasoning)
 		}
 		for _, deltaCall := range choice.Delta.ToolCalls {
-			idx := len(a.toolCalls)
-			if deltaCall.Index != nil {
-				idx = *deltaCall.Index
-			}
+			idx := a.toolSlots.Resolve(deltaCall)
 			stored := a.toolCalls[idx]
 			if stored == nil {
 				copyCall := apicompat.ChatToolCall{Type: "function"}
@@ -561,7 +560,13 @@ func (a *openAIChatCompletionsStreamAccumulator) ResponseBody(usage *OpenAIUsage
 		msg.ReasoningContent = a.reasoning.String()
 	}
 	if len(a.toolCalls) > 0 {
-		for i := 0; i < len(a.toolCalls); i++ {
+		// 兼容上游的 index 可能不连续，按实际收到的索引重建。
+		indices := make([]int, 0, len(a.toolCalls))
+		for idx := range a.toolCalls {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		for _, i := range indices {
 			call := a.toolCalls[i]
 			if call == nil {
 				continue

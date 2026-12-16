@@ -169,7 +169,8 @@ func (s *GatewayService) ForwardAsChatCompletions(
 			}
 		}
 
-		writeGatewayCCError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
+		status, code, message := resolveCompatUpstreamError(c, account, resp, respBody, upstreamMsg)
+		writeGatewayCCError(c, status, code, message)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 

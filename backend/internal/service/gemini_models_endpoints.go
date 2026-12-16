@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -163,11 +164,25 @@ func modelsEndpointAccountRank(a *Account) int {
 // AI Studio 兼容账号原样返回上游响应；Vertex 服务账号读取 Google 发布方模型列表后转换格式，
 // 上游非 2xx 时原样返回该响应；Vertex API Key 账号返回内置列表。
 func (s *GeminiMessagesCompatService) ForwardListModels(ctx context.Context, account *Account) (*UpstreamHTTPResult, error) {
+	return s.ForwardListModelsPage(ctx, account, "", "")
+}
+
+// ForwardListModelsPage 转发 AI Studio API Key 账号的分页参数，分页游标由上游解释。
+func (s *GeminiMessagesCompatService) ForwardListModelsPage(ctx context.Context, account *Account, pageSize, pageToken string) (*UpstreamHTTPResult, error) {
 	if account == nil {
 		return nil, errors.New("account is nil")
 	}
 	if !account.IsVertexServiceAccount() {
-		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models")
+		query := url.Values{}
+		if account.Type == AccountTypeAPIKey {
+			if pageSize != "" {
+				query.Set("pageSize", pageSize)
+			}
+			if pageToken != "" {
+				query.Set("pageToken", pageToken)
+			}
+		}
+		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models", query)
 	}
 	if account.IsVertexAPIKey() {
 		return geminiModelsJSONResult(http.StatusOK, gemini.FallbackModelsList())
@@ -194,7 +209,7 @@ func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, accou
 		return nil, errors.New("account is nil")
 	}
 	if !account.IsVertexServiceAccount() {
-		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models/"+model)
+		return s.forwardGeminiModelsGET(ctx, account, "/v1beta/models/"+model, nil)
 	}
 	if account.IsVertexAPIKey() {
 		return geminiModelsJSONResult(http.StatusOK, gemini.FallbackModel(model))
@@ -221,7 +236,7 @@ func (s *GeminiMessagesCompatService) ForwardGetModel(ctx context.Context, accou
 
 // forwardGeminiModelsGET 向 AI Studio 兼容上游转发模型接口的 GET 请求。
 // path 会被直接拼到上游 base URL 后面，因此按路径护栏逐片段校验，见 upstream_path_guard.go。
-func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context, account *Account, path string) (*UpstreamHTTPResult, error) {
+func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context, account *Account, path string, query url.Values) (*UpstreamHTTPResult, error) {
 	sanitizedPath, ok := sanitizedUpstreamPathSuffix(path)
 	if !ok || sanitizedPath == "" {
 		return nil, errors.New("invalid path")
@@ -237,6 +252,14 @@ func (s *GeminiMessagesCompatService) forwardGeminiModelsGET(ctx context.Context
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
 		return nil, err
+	}
+	if len(query) > 0 {
+		// 只写入明确允许的分页键，客户端鉴权参数不会进入上游 URL。
+		values := req.URL.Query()
+		for key, entries := range query {
+			values[key] = entries
+		}
+		req.URL.RawQuery = values.Encode()
 	}
 
 	switch account.Type {

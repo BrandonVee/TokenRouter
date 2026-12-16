@@ -71,7 +71,7 @@ func TestStream_ReasoningOnlySynthesizesVisibleText(t *testing.T) {
 				sawMessageDone = true
 				require.Equal(t, "thinking before final", e.Item.Content[0].Text)
 			}
-		case "response.completed":
+		case "response.incomplete":
 			require.NotNil(t, e.Response)
 			require.Equal(t, "incomplete", e.Response.Status)
 			require.NotNil(t, e.Response.IncompleteDetails)
@@ -82,9 +82,68 @@ func TestStream_ReasoningOnlySynthesizesVisibleText(t *testing.T) {
 			require.Equal(t, "thinking before final", e.Response.Output[1].Content[0].Text)
 		}
 	}
+	require.Equal(t, "response.incomplete", events[len(events)-1].Type)
 	require.True(t, sawTextDelta, "reasoning-only stream must produce visible text delta")
 	require.True(t, sawTextDone, "reasoning-only stream must close visible text part")
 	require.True(t, sawMessageDone, "reasoning-only stream must close synthesized message item")
+}
+
+// 两个工具没有 index，第二个调用打开后，第一个工具按 ID 继续传参。
+func TestChatBridgesKeepIndexlessToolCallsSeparate(t *testing.T) {
+	chunks := []string{
+		`{"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"first","arguments":"{"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":null,"id":"call_b","function":{"name":"second","arguments":"{\"b\":2}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"arguments":"\"a\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"1}"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+	}
+	events := collectStreamEvents(t, chunks)
+	terminal := events[len(events)-1]
+	require.Equal(t, "response.completed", terminal.Type)
+	require.Len(t, terminal.Response.Output, 2)
+	for _, event := range events {
+		if event.Type == "response.output_item.done" {
+			require.Equal(t, *event.Item, terminal.Response.Output[event.OutputIndex])
+		}
+	}
+	tools := assembleToolUseBlocks(collectAnthropicStreamEvents(t, chunks))
+	require.Len(t, tools, 2)
+	for i, id := range []string{"call_a", "call_b"} {
+		require.Equal(t, id, terminal.Response.Output[i].CallID)
+		require.Equal(t, id, tools[i].ID)
+		require.JSONEq(t, tools[i].Input, terminal.Response.Output[i].Arguments)
+	}
+	require.JSONEq(t, `{"a":1}`, tools[0].Input)
+	require.JSONEq(t, `{"b":2}`, tools[1].Input)
+}
+
+func TestChatStreamSparseToolIndexAndLateText(t *testing.T) {
+	events := collectStreamEvents(t, []string{
+		`{"choices":[{"delta":{"tool_calls":[{"index":7,"id":"call_7","function":{"name":"search","arguments":{}}}]}}]}`,
+		`{"choices":[{"delta":{"content":"checking"},"finish_reason":"tool_calls"}]}`,
+	})
+	items := events[len(events)-1].Response.Output
+	require.Len(t, items, 2)
+	require.Equal(t, "call_7", items[0].CallID)
+	require.Equal(t, "checking", items[1].Content[0].Text)
+}
+
+func TestChatStreamLateCallIDIsConsistent(t *testing.T) {
+	events := collectStreamEvents(t, []string{
+		`{"id":"first","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{"}}]}}]}`,
+		`{"id":"second","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_real","function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}`,
+	})
+	var args string
+	for _, event := range events {
+		if event.Item != nil {
+			require.Equal(t, "call_real", event.Item.CallID)
+		}
+		if event.Type == "response.function_call_arguments.delta" {
+			args += event.Delta
+		}
+	}
+	require.Equal(t, "{}", args)
+	require.Equal(t, "first", events[len(events)-1].Response.ID)
 }
 
 func TestStream_ReasoningOnlyBlankDoesNotSynthesizeVisibleText(t *testing.T) {

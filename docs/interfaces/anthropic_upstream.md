@@ -41,6 +41,10 @@ API Key 的 Messages 转发、透传与账号测试共用 URL 拼接规则：仅
 
 Responses 请求转换为 Anthropic Messages 时，只发送 Anthropic 入站协议可识别的内容块。OpenAI `reasoning`、`reasoning_text`、未知专有分片、空内容消息和纯空白文本块会被过滤；空白文本与合法图片并存时仅删除坏文本，保留图片。`function_call` / `function_call_output` 仍按调用 ID 转为相邻的 `tool_use` / `tool_result`，过滤过程不能破坏工具配对、角色交替或历史顺序。
 
+原生 Messages 流与 API Key 透传都采集 `message_start.message.usage.output_tokens`，后续 `message_delta` 的正数累计值覆盖首帧计数。若在增量前断流，已观测用量进入部分结算。非流式响应桥接到 Messages 时，`tool_use.input` 必须是 JSON 对象，截断的普通函数参数以空对象兜底，自定义工具的自由文本用 `input` 字段承载。
+
+桥接生成固定 `thinking.budget_tokens` 时，如果默认或客户端指定的 `max_tokens` 不高于思考预算，则将上游总上限提高到预算加 1000。自适应思考由模型决定，无需这项调整。
+
 ## 模型与请求策略
 
 模型依次经过 Key 重定向、渠道映射和账号映射；可请求列表是分组策略、渠道和当前账号能力的交集，不是默认模型常量的直接输出。Bedrock/Vertex 的供应商模型标识可与客户端 Anthropic 名称不同，计费模型也可以由渠道单独指定。

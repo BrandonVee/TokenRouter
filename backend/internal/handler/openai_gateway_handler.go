@@ -395,6 +395,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
+	// 先恢复客户端附带的外部上下文，提示词替换、审核和工具校验读取同一份请求体。
+	body = service.NormalizeCodexAgentContext(body)
 	// 用户提示词替换必须在 compact 归一化之后、模型解析之前执行。
 	body = h.gatewayService.ApplyUserPromptReplacement(c.Request.Context(), body, "openai_responses")
 	sessionHashBody := body

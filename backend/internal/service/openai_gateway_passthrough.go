@@ -268,8 +268,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	imageCount := 0
 	var imageOutputSizes []string
 	var responseBody []byte
+	responseModel := upstreamPassthroughModel
+	if account.Type == AccountTypeAPIKey {
+		// SSE 中的模型错误需要归属到实际发送的 model，包括直接透传别名。
+		responseModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	}
 	if reqStream {
-		result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, upstreamPassthroughModel)
+		result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, startTime, reqModel, responseModel)
 		if err != nil {
 			return nil, err
 		}
@@ -280,7 +285,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		imageOutputSizes = result.imageOutputSizes
 		responseBody = result.responseBody
 	} else {
-		result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, upstreamPassthroughModel)
+		result, err := s.handleNonStreamingResponsePassthrough(ctx, resp, c, account, reqModel, responseModel)
 		if err != nil {
 			return nil, err
 		}
@@ -631,6 +636,14 @@ func writeOpenAIPassthroughErrorEnvelope(c *gin.Context, downstreamStatus int, u
 	c.Data(downstreamStatus, "application/json; charset=utf-8", body)
 }
 
+// openAIPassthroughErrorModel 使用 API Key 透传实际发送的模型记录错误与冷却。
+func openAIPassthroughErrorModel(account *Account, forwardedModel string) string {
+	if account != nil && account.Type == AccountTypeAPIKey {
+		return forwardedModel
+	}
+	return canonicalOpenAIAccountSchedulingModel(account, forwardedModel)
+}
+
 func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	ctx context.Context,
 	resp *http.Response,
@@ -654,8 +667,7 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 	reqModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody)
-	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
-	decision := s.applyOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, canonicalModel)
+	decision := s.applyOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, openAIPassthroughErrorModel(account, reqModel))
 	if decision.ShouldReturnGenericError() {
 		MarkResponseCommitted(c)
 		writeOpenAIPassthroughErrorEnvelope(c, http.StatusInternalServerError, resp.Header, "Upstream gateway error")
@@ -724,8 +736,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	// 刚被限流的账号。请求级错误例外：不冷却账号，也不触发池模式重试。
 	if !requestScopedError {
 		reqModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody)
-		canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
-		decision := s.applyOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, canonicalModel)
+		decision := s.applyOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, openAIPassthroughErrorModel(account, reqModel))
 		if decision.ShouldReturnGenericError() {
 			MarkResponseCommitted(c)
 			writeOpenAIPassthroughErrorEnvelope(c, http.StatusInternalServerError, resp.Header, "Upstream gateway error")
@@ -1260,6 +1271,44 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 	)
 }
 
+// MaxRequestScopedRetryDelay 是请求级瞬时故障单次退避的上限，判断是否切号时共用。
+const MaxRequestScopedRetryDelay = 8 * time.Second
+
+// openAICapacityRetryDelay 兼容 HTTP 响应头和被中转包装进 failed 事件的重试时间。
+func openAICapacityRetryDelay(headers http.Header, payload []byte) time.Duration {
+	for _, hint := range []struct {
+		raw  string
+		unit time.Duration
+	}{
+		{headers.Get("Retry-After"), time.Second},
+		{headers.Get("Retry-After-Ms"), time.Millisecond},
+		{gjson.GetBytes(payload, "response.error.headers.retry-after").String(), time.Second},
+		{gjson.GetBytes(payload, "error.headers.retry-after").String(), time.Second},
+		{gjson.GetBytes(payload, "response.error.headers.retry-after-ms").String(), time.Millisecond},
+		{gjson.GetBytes(payload, "error.headers.retry-after-ms").String(), time.Millisecond},
+	} {
+		raw := strings.TrimSpace(hint.raw)
+		if raw == "" {
+			continue
+		}
+		if n, err := strconv.ParseFloat(raw, 64); err == nil && n > 0 {
+			// 超过等待预算的值只用来决定切号，避免大数转换为 Duration 时溢出。
+			if n > float64(MaxRequestScopedRetryDelay)/float64(hint.unit) {
+				return MaxRequestScopedRetryDelay + time.Nanosecond
+			}
+			return time.Duration(n * float64(hint.unit))
+		}
+		if hint.unit == time.Second {
+			if until, err := http.ParseTime(raw); err == nil {
+				if delay := time.Until(until); delay > 0 {
+					return delay
+				}
+			}
+		}
+	}
+	return 0
+}
+
 // newOpenAIStreamPolicyFailoverError 构造应用账号策略后的流内故障转移错误。
 // 下游错误体保持统一封装，同时保留语义状态和上游响应头供 handler 最终处理。
 func (s *OpenAIGatewayService) newOpenAIStreamPolicyFailoverError(
@@ -1290,6 +1339,15 @@ func (s *OpenAIGatewayService) newOpenAIStreamPolicyFailoverError(
 	})
 	failoverErr := newOpenAIUpstreamFailoverError(statusCode, responseHeaders, body, message, retryableOnSameAccount)
 	failoverErr.RequestScopedTransient = isOpenAIUpstreamCapacityShedEvent(payload)
+	if failoverErr.RequestScopedTransient && account != nil && account.Type == AccountTypeAPIKey && !account.IsPoolMode() {
+		// 单凭据上游明确要求长时间等待时，直接交给已有切号逻辑。
+		delay := openAICapacityRetryDelay(responseHeaders, payload)
+		if delay > MaxRequestScopedRetryDelay {
+			failoverErr.RetryableOnSameAccount = false
+		} else {
+			failoverErr.SameAccountRetryDelay = delay
+		}
+	}
 	return failoverErr
 }
 
@@ -1638,20 +1696,13 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		return nil, err
 	}
 
-	if isEventStreamResponse(resp.Header) {
+	declaresSSE := isEventStreamResponse(resp.Header)
+	parsedUsage, usageParsed := extractOpenAIUsageFromJSONBytes(body)
+	if declaresSSE && !usageParsed {
 		return s.handlePassthroughSSEToJSON(ctx, resp, c, account, body, originalModel, mappedModel)
 	}
-
-	usage := &OpenAIUsage{}
-	usageParsed := false
-	if len(body) > 0 {
-		if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(body); ok {
-			*usage = parsedUsage
-			usageParsed = true
-		}
-	}
+	usage := &parsedUsage
 	if !usageParsed {
-
 		usage = s.parseSSEUsageFromBody(string(body))
 	}
 
@@ -1660,6 +1711,11 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json"
+	}
+	// c.Data 会保留已复制的响应头，需显式纠正错误的 SSE 类型。
+	if declaresSSE {
+		contentType = "application/json"
+		c.Writer.Header().Set("Content-Type", contentType)
 	}
 	if originalModel != "" && mappedModel != "" && originalModel != mappedModel {
 		body = s.replaceModelInResponseBody(body, mappedModel, originalModel)

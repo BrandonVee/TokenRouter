@@ -46,12 +46,16 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 					})
 				}
 			}
-		case "function_call":
+		case "function_call", "custom_tool_call":
+			input := item.Arguments
+			if item.Type == "custom_tool_call" {
+				input = item.Input
+			}
 			blocks = append(blocks, AnthropicContentBlock{
 				Type:  "tool_use",
 				ID:    fromResponsesCallID(item.CallID),
 				Name:  item.Name,
-				Input: sanitizeAnthropicToolUseInput(item.Name, item.Arguments),
+				Input: bufferedAnthropicToolInput(item.Type, item.Name, input),
 			})
 		case "web_search_call":
 			toolUseID := "srvtoolu_" + item.ID
@@ -136,6 +140,19 @@ func containsAnthropicToolUseBlock(blocks []AnthropicContentBlock) bool {
 		}
 	}
 	return false
+}
+
+// 非流式 tool_use.input 必须是对象。截断的参数不能使整个响应序列化失败，
+// 自由文本工具则按入站工具声明的 input 字段保留正文。
+func bufferedAnthropicToolInput(kind, name, raw string) json.RawMessage {
+	if strings.HasPrefix(strings.TrimSpace(raw), "{") && json.Valid([]byte(raw)) {
+		return sanitizeAnthropicToolUseInput(name, raw)
+	}
+	if kind == "custom_tool_call" {
+		wrapped, _ := json.Marshal(map[string]string{"input": raw})
+		return wrapped
+	}
+	return json.RawMessage("{}")
 }
 
 func sanitizeAnthropicToolUseInput(name string, raw string) json.RawMessage {

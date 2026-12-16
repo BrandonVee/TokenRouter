@@ -39,6 +39,23 @@ func convertGolden(t *testing.T, input string) []ChatMessage {
 	return msgs
 }
 
+func TestResponsesToolObjectArgumentsAndCommentary(t *testing.T) {
+	const input = `[
+		{"type":"function_call","call_id":"call_a","name":"lookup","arguments":{"id":9007199254740993}},
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]},
+		{"type":"function_call_output","call_id":"call_a","output":"ready"}
+	]`
+	messages := convertGolden(t, input)
+	assertChatInvariants(t, messages)
+	require.Len(t, messages, 3)
+	require.Equal(t, "checking", chatMessageContentText(messages[1].Content))
+	require.Equal(t, `{"id":9007199254740993}`, messages[1].ToolCalls[0].Function.Arguments)
+	require.Equal(t, "tool", messages[2].Role)
+	var items []ResponsesInputItem
+	require.NoError(t, json.Unmarshal([]byte(input), &items))
+	require.Equal(t, messages[1].ToolCalls[0].Function.Arguments, items[0].Arguments)
+}
+
 // 单个工具调用回合，覆盖最初触发“no response”/400 的 Codex 形状。
 func TestGolden_SingleToolCall(t *testing.T) {
 	msgs := convertGolden(t, `[

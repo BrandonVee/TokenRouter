@@ -42,13 +42,17 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 					refusalText += part.Refusal
 				}
 			}
-		case "function_call":
+		case "function_call", "custom_tool_call":
+			arguments := item.Arguments
+			if item.Type == "custom_tool_call" {
+				arguments = item.Input
+			}
 			toolCalls = append(toolCalls, ChatToolCall{
 				ID:   item.CallID,
 				Type: "function",
 				Function: ChatFunctionCall{
 					Name:      item.Name,
-					Arguments: item.Arguments,
+					Arguments: arguments,
 				},
 			})
 		case "reasoning":
@@ -480,34 +484,93 @@ func generateChatCmplID() string {
 // paths where the terminal event may have empty output.
 // ---------------------------------------------------------------------------
 
+// 每个并行调用独立持有参数缓冲，切片扩容时只移动指针，避免复制已写入的 Builder。
 type bufferedFuncCall struct {
-	OutputIndex int // 保留上游输出索引，不能把工具在切片中的顺序当成完整输出的索引。
-	CallID      string
-	Name        string
-	Args        strings.Builder
+	item ResponsesOutput
+	args strings.Builder
 }
 
-// BufferedResponseAccumulator collects content from Responses SSE delta events
-// so that non-streaming handlers can reconstruct output when the terminal event
-// (response.completed / response.done) carries an empty output array.
+// BufferedResponseAccumulator 在上游终态省略正文或工具参数时重建输出。
 type BufferedResponseAccumulator struct {
-	text                 strings.Builder
-	refusal              strings.Builder
-	reasoning            strings.Builder
-	funcCalls            []bufferedFuncCall
-	outputIndexToFuncIdx map[int]int
+	text      strings.Builder
+	refusal   strings.Builder
+	reasoning strings.Builder
+	funcCalls []*bufferedFuncCall
+	byIndex   map[int]*bufferedFuncCall
+	byCallID  map[string]*bufferedFuncCall
 }
 
-// NewBufferedResponseAccumulator returns an initialised accumulator.
 func NewBufferedResponseAccumulator() *BufferedResponseAccumulator {
-	return &BufferedResponseAccumulator{
-		outputIndexToFuncIdx: make(map[int]int),
+	return &BufferedResponseAccumulator{}
+}
+
+// recordToolItem 保留工具类型、名称空间和原始标识。完整快照优先于参数分片。
+func (a *BufferedResponseAccumulator) recordToolItem(index int, item *ResponsesOutput) {
+	if item == nil || (item.Type != "function_call" && item.Type != "custom_tool_call") {
+		return
+	}
+	if a.byIndex == nil {
+		a.byIndex = make(map[int]*bufferedFuncCall)
+		a.byCallID = make(map[string]*bufferedFuncCall)
+	}
+	call := a.byCallID[item.CallID]
+	if call == nil {
+		call = a.byIndex[index]
+		if call != nil && item.CallID != "" && call.item.CallID != "" && call.item.CallID != item.CallID {
+			call = nil
+		}
+	}
+	if call == nil {
+		call = &bufferedFuncCall{item: *item}
+		a.funcCalls = append(a.funcCalls, call)
+	} else {
+		if item.CallID != "" {
+			call.item.CallID = item.CallID
+		}
+		if item.Name != "" {
+			call.item.Name = item.Name
+		}
+		if item.ID != "" {
+			call.item.ID = item.ID
+		}
+		if item.Namespace != "" {
+			call.item.Namespace = item.Namespace
+		}
+		if len(item.EncryptedFunctionArgs) > 0 {
+			call.item.EncryptedFunctionArgs = item.EncryptedFunctionArgs
+		}
+		if item.Arguments != "" || item.Input != "" {
+			call.item.Arguments, call.item.Input = item.Arguments, item.Input
+		}
+		if item.Status != "" {
+			call.item.Status = item.Status
+		}
+	}
+	a.byIndex[index] = call
+	if call.item.CallID != "" {
+		a.byCallID[call.item.CallID] = call
 	}
 }
 
-// ProcessEvent inspects a single Responses SSE event and accumulates any
-// content it carries. Only delta events that contribute to the final output
-// are handled; all other event types are silently ignored.
+// fillArguments 只补缺失参数，避免同一份完整参数和增量被拼接两次。
+func (call *bufferedFuncCall) fillArguments(item *ResponsesOutput) {
+	if call == nil || call.item.Type != item.Type {
+		return
+	}
+	if item.Type == "custom_tool_call" && item.Input == "" {
+		item.Input = call.item.Input
+		if item.Input == "" {
+			item.Input = call.args.String()
+		}
+	}
+	if item.Type == "function_call" && item.Arguments == "" {
+		item.Arguments = call.item.Arguments
+		if item.Arguments == "" {
+			item.Arguments = call.args.String()
+		}
+	}
+}
+
 func (a *BufferedResponseAccumulator) ProcessEvent(event *ResponsesStreamEvent) {
 	switch event.Type {
 	case "response.output_text.delta":
@@ -518,20 +581,23 @@ func (a *BufferedResponseAccumulator) ProcessEvent(event *ResponsesStreamEvent) 
 		if event.Delta != "" {
 			_, _ = a.refusal.WriteString(event.Delta)
 		}
-	case "response.output_item.added":
-		if event.Item != nil && (event.Item.Type == "function_call" || event.Item.Type == "custom_tool_call") {
-			idx := len(a.funcCalls)
-			a.outputIndexToFuncIdx[event.OutputIndex] = idx
-			a.funcCalls = append(a.funcCalls, bufferedFuncCall{
-				OutputIndex: event.OutputIndex,
-				CallID:      event.Item.CallID,
-				Name:        event.Item.Name,
-			})
-		}
+	case "response.output_item.added", "response.output_item.done":
+		a.recordToolItem(event.OutputIndex, event.Item)
 	case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
-		if event.Delta != "" {
-			if idx, ok := a.outputIndexToFuncIdx[event.OutputIndex]; ok {
-				_, _ = a.funcCalls[idx].Args.WriteString(event.Delta)
+		if call := a.byIndex[event.OutputIndex]; call != nil && event.Delta != "" {
+			// 有真实分片时，忽略 added 事件中的空对象占位。
+			if call.item.Arguments == "{}" {
+				call.item.Arguments = ""
+			}
+			_, _ = call.args.WriteString(event.Delta)
+		}
+	case "response.function_call_arguments.done", "response.custom_tool_call_input.done":
+		if call := a.byIndex[event.OutputIndex]; call != nil {
+			if event.Arguments != "" {
+				call.item.Arguments = event.Arguments
+			}
+			if event.Input != "" {
+				call.item.Input = event.Input
 			}
 		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
@@ -577,21 +643,20 @@ func (a *BufferedResponseAccumulator) BuildOutput() []ResponsesOutput {
 		})
 	}
 
-	for i := range a.funcCalls {
-		out = append(out, ResponsesOutput{
-			Type:      "function_call",
-			CallID:    a.funcCalls[i].CallID,
-			Name:      a.funcCalls[i].Name,
-			Arguments: a.funcCalls[i].Args.String(),
-		})
+	for _, call := range a.funcCalls {
+		item := call.item
+		call.fillArguments(&item)
+		if item.Status == "in_progress" {
+			// 重建只发生在终态，不能把 added 的进行中状态带回完成响应。
+			item.Status = ""
+		}
+		out = append(out, item)
 	}
 
 	return out
 }
 
-// SupplementResponseOutput fills resp.Output from accumulated delta content
-// when the terminal event delivered an empty output array. If resp.Output is
-// already populated, this is a no-op (preserves backward compatibility).
+// SupplementResponseOutput 保留上游返回的完整内容，补齐缺失的文本和工具参数。
 func (a *BufferedResponseAccumulator) SupplementResponseOutput(resp *ResponsesResponse) {
 	if resp == nil {
 		return
@@ -618,20 +683,18 @@ func (a *BufferedResponseAccumulator) SupplementResponseOutput(resp *ResponsesRe
 
 	for outputIndex := range resp.Output {
 		item := &resp.Output[outputIndex]
-		if item.Type != "function_call" || item.Arguments != "" {
+		if item.Type != "function_call" && item.Type != "custom_tool_call" {
 			continue
 		}
-		for funcIndex := range a.funcCalls {
-			call := &a.funcCalls[funcIndex]
-			matchesCallID := item.CallID != "" && item.CallID == call.CallID
-			if !matchesCallID && call.OutputIndex != outputIndex {
+		// 终态可能重排工具，优先按调用 ID 补齐，两个不同 ID 不能仅靠位置配对。
+		call := a.byCallID[item.CallID]
+		if call == nil {
+			call = a.byIndex[outputIndex]
+			if call != nil && item.CallID != "" && call.item.CallID != "" {
 				continue
 			}
-			if call.Args.Len() > 0 {
-				item.Arguments = call.Args.String()
-			}
-			break
 		}
+		call.fillArguments(item)
 	}
 }
 

@@ -55,6 +55,11 @@ func TestSameAccountRetryDelayFor(t *testing.T) {
 	t.Run("ordinary error", func(t *testing.T) {
 		require.Equal(t, sameAccountRetryDelay, sameAccountRetryDelayFor(&service.UpstreamFailoverError{}, 10))
 	})
+	t.Run("上游等待时间作为退避下限", func(t *testing.T) {
+		err := &service.UpstreamFailoverError{RequestScopedTransient: true, SameAccountRetryDelay: 3 * time.Second}
+		require.Equal(t, 3*time.Second, sameAccountRetryDelayFor(err, 1))
+		require.Equal(t, 4*time.Second, sameAccountRetryDelayFor(err, 4))
+	})
 	t.Run("nil error", func(t *testing.T) {
 		require.Equal(t, sameAccountRetryDelay, sameAccountRetryDelayFor(nil, 10))
 	})

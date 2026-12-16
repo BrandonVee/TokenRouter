@@ -106,13 +106,18 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
-	res, err := h.geminiCompatService.ForwardListModels(c.Request.Context(), account)
+	res, err := h.geminiCompatService.ForwardListModelsPage(c.Request.Context(), account, c.Query("pageSize"), c.Query("pageToken"))
 	if err != nil {
 		googleError(c, http.StatusBadGateway, err.Error())
 		return
 	}
 	if shouldFallbackGeminiModels(res) {
 		writeGeminiModelsListWithAPIKeyAliases(c, gemini.FallbackModelsList(), apiKey)
+		return
+	}
+	if res.StatusCode != http.StatusOK {
+		// 上游可能拒绝失效的分页游标，错误正文不应再按模型列表过滤。
+		writeUpstreamResponse(c, res)
 		return
 	}
 	res.Body = appendAPIKeyAliasesToGeminiModelsJSON(res.Body, apiKey.ModelMapping)
@@ -1095,6 +1100,10 @@ func filterGeminiModelListForAPIKey(body []byte, key *service.APIKey) ([]byte, e
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
+	}
+	if payload != nil && len(payload["models"]) == 0 {
+		// Google 的空页可以省略 models，请保留可能存在的下一页游标。
+		return body, nil
 	}
 	var models []map[string]json.RawMessage
 	if err := json.Unmarshal(payload["models"], &models); err != nil {

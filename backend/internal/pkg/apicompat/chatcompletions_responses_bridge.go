@@ -301,7 +301,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			}
 			continue
 		case "function_call":
-			arguments := rawString(item["arguments"])
+			arguments := decodeToolArguments(item["arguments"])
 			if strings.TrimSpace(arguments) == "" {
 				arguments = "{}"
 			}
@@ -325,10 +325,7 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 		case "tool_search_call":
 			// tool_search 调用的 arguments 是 JSON 对象（如 {"query": ...}），
 			// 原文即为降级 function 调用的 arguments 字符串。
-			arguments := strings.TrimSpace(string(bytesTrimSpace(item["arguments"])))
-			if s := rawString(item["arguments"]); s != "" {
-				arguments = s
-			}
+			arguments := decodeToolArguments(item["arguments"])
 			if arguments == "" || arguments == "null" {
 				arguments = "{}"
 			}
@@ -431,6 +428,19 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 		chatContent, err := responsesContentToChatContent(content, role)
 		if err != nil {
 			return nil, nil, err
+		}
+		// Codex 有时在调用和结果之间补充说明。把说明并入同一条 assistant，
+		// 避免重排工具结果后整个请求以一条孤立的 assistant 结束。
+		if n := len(messages); role == "assistant" && n > 0 && len(messages[n-1].ToolCalls) > 0 {
+			prev := &messages[n-1]
+			text := chatMessageContentText(chatContent)
+			if text != "" {
+				if before := chatMessageContentText(prev.Content); before != "" {
+					text = before + "\n\n" + text
+				}
+				prev.Content = rawJSONString(text)
+			}
+			continue
 		}
 		messages = append(messages, ChatMessage{Role: role, Content: chatContent})
 		// reasoning 只允许跨过 assistant 文本消息。
@@ -1291,9 +1301,8 @@ type ChatCompletionsToResponsesStreamState struct {
 	CreatedSent    bool
 	CompletedSent  bool
 
-	// nextOutputIndex 按 item 打开顺序分配 output_index，保证流式索引与最终
-	// response.output 数组顺序一致。
-	nextOutputIndex int
+	// 按打开顺序分配位置，终态直接复用每个 output_item.done 的 ID 和内容。
+	output []ResponsesOutput
 
 	// reasoning item 生命周期。DeepSeek 类上游会先流出 reasoning_content，再
 	// 流出正文，因此 reasoning 必须作为独立 output item，在 delta 前打开，并在
@@ -1312,6 +1321,7 @@ type ChatCompletionsToResponsesStreamState struct {
 	Reasoning strings.Builder
 
 	ToolCalls           map[int]*ChatToolCall
+	toolSlots           ChatToolCallSlots
 	ToolItemIDs         map[int]string
 	ToolOutputIndex     map[int]int
 	toolArgumentBuffers map[int]*strings.Builder
@@ -1341,8 +1351,7 @@ type ChatCompletionsToResponsesStreamState struct {
 	// toolNamespace 记录工具调用宣告时命中的 namespace 归属（见 NamespaceTools）。
 	toolNamespace map[int]NamespacedToolName
 
-	// toolAnnounced 记录 output_item.added 是否已发出。存在 custom 工具且名字
-	// 尚未到达时延迟宣告，待名字可判定类型后再补发（见 announceChatToolItem）。
+	// toolAnnounced 记录 output_item.added 是否已发出，ID 和名称到齐后再宣告。
 	toolAnnounced map[int]bool
 
 	FinishReason string
@@ -1384,8 +1393,8 @@ func (state *ChatCompletionsToResponsesStreamState) ValidateToolCallArguments() 
 }
 
 func (state *ChatCompletionsToResponsesStreamState) allocOutputIndex() int {
-	idx := state.nextOutputIndex
-	state.nextOutputIndex++
+	idx := len(state.output)
+	state.output = append(state.output, ResponsesOutput{})
 	return idx
 }
 
@@ -1398,7 +1407,8 @@ func ChatCompletionsChunkToResponsesEvents(
 	if chunk == nil || state == nil {
 		return nil
 	}
-	if chunk.ID != "" {
+	// response.created 发出后，后续分片即便换了 ID 也必须属于同一个响应。
+	if !state.CreatedSent && chunk.ID != "" {
 		state.ResponseID = chunk.ID
 	}
 	if state.Model == "" && chunk.Model != "" {
@@ -1440,18 +1450,12 @@ func ChatCompletionsChunkToResponsesEvents(
 			}))
 		}
 		for _, toolCall := range choice.Delta.ToolCalls {
-			idx := 0
-			if toolCall.Index != nil {
-				idx = *toolCall.Index
-			}
+			idx := state.toolSlots.Resolve(toolCall)
 			stored, ok := state.ToolCalls[idx]
 			if !ok {
 				// 工具调用开始前需要先关闭仍打开的 reasoning item。
 				events = append(events, closeChatReasoningItem(state)...)
 				copyCall := toolCall
-				if copyCall.ID == "" {
-					copyCall.ID = generateItemID()
-				}
 				copyCall.Type = "function"
 				// arguments 由下面的共享累加逻辑统一处理，避免 GLM/Zhipu 这类
 				// 首帧同时携带 id/name/arguments 的上游把首帧参数计入两次。
@@ -1461,7 +1465,7 @@ func ChatCompletionsChunkToResponsesEvents(
 				state.ToolItemIDs[idx] = generateItemID()
 				state.ToolOutputIndex[idx] = state.allocOutputIndex()
 			} else {
-				if toolCall.ID != "" {
+				if toolCall.ID != "" && !state.toolAnnounced[idx] {
 					stored.ID = toolCall.ID
 				}
 				if toolCall.Function.Name != "" {
@@ -1537,21 +1541,27 @@ func FinalizeChatCompletionsResponsesStream(state *ChatCompletionsToResponsesStr
 	// function_call_arguments.done 与 output_item.done 后才会认为工具调用完成。
 	events = append(events, closeChatToolItems(state)...)
 
+	// 事件名与终态一致，避免客户端把达到输出上限的回复当作完整结果。
+	eventType := "response.completed"
 	status := "completed"
 	var incompleteDetails *ResponsesIncompleteDetails
 	if state.FinishReason == "length" {
+		eventType = "response.incomplete"
 		status = "incomplete"
 		incompleteDetails = &ResponsesIncompleteDetails{Reason: "max_output_tokens"}
 	}
 
+	if state.MessageItemID == "" && len(state.ToolCalls) == 0 {
+		state.output = append(state.output, emptyResponsesMessageOutput())
+	}
 	state.CompletedSent = true
-	events = append(events, chatToResponsesEvent(state, "response.completed", &ResponsesStreamEvent{
+	events = append(events, chatToResponsesEvent(state, eventType, &ResponsesStreamEvent{
 		Response: &ResponsesResponse{
 			ID:                state.ResponseID,
 			Object:            "response",
 			Model:             state.Model,
 			Status:            status,
-			Output:            state.chatOutput(),
+			Output:            state.output,
 			Usage:             state.Usage,
 			IncompleteDetails: incompleteDetails,
 		},
@@ -1690,9 +1700,8 @@ func ensureChatToResponsesTextPart(state *ChatCompletionsToResponsesStreamState)
 	})}
 }
 
-// announceChatToolItem 在类型可判定时发出工具调用的 output_item.added。custom
-// 工具的判定依赖名字：名字未到且请求里存在 custom 工具时延迟宣告，避免 added/done
-// 的项类型不一致；force 用于流收尾，名字始终未到时按 function_call 兜底。
+// announceChatToolItem 在 ID 和名称齐备时发出 output_item.added。
+// force 用于流收尾，名称始终未到时按 function_call 兜底。
 func announceChatToolItem(
 	state *ChatCompletionsToResponsesStreamState,
 	idx int,
@@ -1702,8 +1711,12 @@ func announceChatToolItem(
 	if state.toolAnnounced[idx] {
 		return nil
 	}
-	if !force && stored.Function.Name == "" && (len(state.CustomTools) > 0 || state.ToolSearchDeclared || len(state.NamespaceTools) > 0) {
+	// ID 或名称可能晚于参数到达。先缓冲，避免 added 和 done 使用不同标识。
+	if !force && (stored.ID == "" || stored.Function.Name == "") {
 		return nil
+	}
+	if stored.ID == "" {
+		stored.ID = generateItemID()
 	}
 	state.toolAnnounced[idx] = true
 	isCustom := state.CustomTools[stored.Function.Name]
@@ -1755,7 +1768,7 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 		return nil
 	}
 	var events []ResponsesStreamEvent
-	for i := 0; i < len(state.ToolCalls); i++ {
+	for _, i := range state.toolSlots.order {
 		toolCall, ok := state.ToolCalls[i]
 		if !ok || toolCall == nil {
 			continue
@@ -1849,77 +1862,6 @@ func closeChatToolItems(state *ChatCompletionsToResponsesStreamState) []Response
 	return events
 }
 
-func (state *ChatCompletionsToResponsesStreamState) chatOutput() []ResponsesOutput {
-	var outputs []ResponsesOutput
-	if state.Reasoning.Len() > 0 {
-		outputs = append(outputs, ResponsesOutput{
-			Type: "reasoning",
-			ID:   generateItemID(),
-			Summary: []ResponsesSummary{{
-				Type: "summary_text",
-				Text: state.Reasoning.String(),
-			}},
-		})
-	}
-	if state.MessageItemID != "" || len(state.ToolCalls) == 0 {
-		outputs = append(outputs, ResponsesOutput{
-			Type: "message",
-			ID:   nonEmpty(state.MessageItemID, generateItemID()),
-			Role: "assistant",
-			Content: []ResponsesContentPart{{
-				Type: "output_text",
-				Text: state.Text.String(),
-			}},
-			Status: "completed",
-		})
-	}
-	for i := 0; i < len(state.ToolCalls); i++ {
-		toolCall, ok := state.ToolCalls[i]
-		if !ok || toolCall == nil {
-			continue
-		}
-		arguments := toolCall.Function.Arguments
-		if strings.TrimSpace(arguments) == "" {
-			arguments = "{}"
-		}
-		if state.toolIsCustom[i] {
-			outputs = append(outputs, ResponsesOutput{
-				Type:   "custom_tool_call",
-				ID:     generateItemID(),
-				CallID: toolCall.ID,
-				Name:   toolCall.Function.Name,
-				Input:  extractCustomToolCallInput(arguments),
-				Status: "completed",
-			})
-			continue
-		}
-		if state.toolIsToolSearch[i] {
-			outputs = append(outputs, ResponsesOutput{
-				Type:      "tool_search_call",
-				ID:        generateItemID(),
-				CallID:    toolCall.ID,
-				Arguments: arguments,
-				Status:    "completed",
-			})
-			continue
-		}
-		name, namespace := toolCall.Function.Name, ""
-		if ns, ok := state.toolNamespace[i]; ok {
-			name, namespace = ns.Name, ns.Namespace
-		}
-		outputs = append(outputs, ResponsesOutput{
-			Type:      "function_call",
-			ID:        generateItemID(),
-			CallID:    toolCall.ID,
-			Name:      name,
-			Namespace: namespace,
-			Arguments: arguments,
-			Status:    "completed",
-		})
-	}
-	return outputs
-}
-
 func chatToResponsesEvent(
 	state *ChatCompletionsToResponsesStreamState,
 	eventType string,
@@ -1928,6 +1870,9 @@ func chatToResponsesEvent(
 	seq := state.SequenceNumber
 	state.SequenceNumber++
 	evt := *template
+	if eventType == "response.output_item.done" && evt.Item != nil {
+		state.output[evt.OutputIndex] = *evt.Item
+	}
 	evt.Type = eventType
 	evt.SequenceNumber = seq
 	return evt
@@ -1955,11 +1900,4 @@ func rawNestedString(raw json.RawMessage, key string) string {
 
 func bytesTrimSpace(raw json.RawMessage) json.RawMessage {
 	return json.RawMessage(strings.TrimSpace(string(raw)))
-}
-
-func nonEmpty(value, fallback string) string {
-	if value != "" {
-		return value
-	}
-	return fallback
 }

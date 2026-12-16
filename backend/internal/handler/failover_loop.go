@@ -36,9 +36,6 @@ const (
 	maxSameAccountRetries = 3
 	// sameAccountRetryDelay 同账号重试间隔
 	sameAccountRetryDelay = 500 * time.Millisecond
-	// maxRequestScopedRetryDelay 限制请求级瞬时错误的指数退避上限，避免高重试配置
-	// 将单次请求拖入分钟级等待。
-	maxRequestScopedRetryDelay = 8 * time.Second
 	// singleAccountBackoffDelay 单账号分组 503 退避重试固定延时。
 	// Service 层在 SingleAccountRetry 模式下已做充分原地重试（最多 3 次、总等待 30s），
 	// Handler 层只需短暂间隔后重新进入 Service 层即可。
@@ -48,18 +45,19 @@ const (
 // sameAccountRetryDelayFor 为请求级瞬时错误计算有上限的指数退避；
 // 其它同账号错误继续使用固定 500ms，保持既有重试时延。
 func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryCount int) time.Duration {
-	if failoverErr == nil || !failoverErr.RequestScopedTransient || retryCount <= 1 {
+	if failoverErr == nil || !failoverErr.RequestScopedTransient {
 		return sameAccountRetryDelay
 	}
 
 	delay := sameAccountRetryDelay
 	for i := 1; i < retryCount; i++ {
-		if delay >= maxRequestScopedRetryDelay/2 {
-			return maxRequestScopedRetryDelay
+		if delay >= service.MaxRequestScopedRetryDelay/2 {
+			return service.MaxRequestScopedRetryDelay
 		}
 		delay *= 2
 	}
-	return delay
+	// 同时满足本地退避与上游最短等待，超预算的单凭据重试已在服务层取消。
+	return min(service.MaxRequestScopedRetryDelay, max(delay, failoverErr.SameAccountRetryDelay))
 }
 
 // FailoverState 跨循环迭代共享的 failover 状态
