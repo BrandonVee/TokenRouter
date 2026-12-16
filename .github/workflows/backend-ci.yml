@@ -9,11 +9,10 @@ permissions:
 
 jobs:
   shell:
-    # 脚本通过模拟容器验证 macOS 工具行为，使用 Intel 运行器避开 ARM64 队列拥堵。
-    runs-on: macos-15-intel
+    # Apple 容器测试使用仓库内的 container 和 plutil 模拟程序，可与 Compose 脚本共用 Linux 运行器。
+    runs-on: ubuntu-latest
     steps:
-      # macOS-15 Runner 使用 Node 20 版 checkout，避免 v6 的 action manifest 解析异常。
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Check deployment scripts
         run: |
           /bin/bash -n deploy/apple-container.sh
