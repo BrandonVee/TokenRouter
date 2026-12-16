@@ -1134,10 +1134,12 @@ func openAIResponsesCompletedEventIsEmpty(data []byte, usage *OpenAIUsage) bool 
 	root := parseRawJSONView(data)
 	for _, path := range [...]string{"error", "response.error"} {
 		value := root.Get(path)
-		if value.Type != gjson.Null && !(value.IsObject() && len(value.Map()) == 0) &&
-			!(value.Type == gjson.String && strings.TrimSpace(value.Str) == "") {
-			return false
+		// 兼容上游会用 null、空对象或空字符串表示没有错误。
+		if value.Type == gjson.Null || (value.IsObject() && len(value.Map()) == 0) ||
+			(value.Type == gjson.String && strings.TrimSpace(value.Str) == "") {
+			continue
 		}
+		return false
 	}
 	for _, path := range [...]string{"response.output", "output"} {
 		output := root.Get(path)
