@@ -85,7 +85,7 @@ Ent schema 不是生产迁移器。数据库权威变更仍须新增 `backend/mi
 
 | Workflow | 验证范围 |
 | --- | --- |
-| `backend-ci.yml`（CI） | 部署 shell/Compose 检查、后端 unit/integration、前端 lint/类型检查/关键 Vitest、golangci-lint |
+| `backend-ci.yml`（CI） | 在 `macos-15-intel` 执行部署 shell/Compose 检查，在 Ubuntu 执行后端 unit/integration、前端 lint/类型检查/关键 Vitest 和 golangci-lint |
 | `security-scan.yml`（Security Scan） | 后端 `govulncheck`、前端生产依赖审计及例外校验 |
 | `release.yml`（Release） | 前端构建、五个平台后端编译、归档校验和及容器镜像发布 |
 

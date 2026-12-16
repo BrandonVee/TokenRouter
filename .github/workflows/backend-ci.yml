@@ -9,7 +9,8 @@ permissions:
 
 jobs:
   shell:
-    runs-on: macos-15
+    # 脚本通过模拟容器验证 macOS 工具行为，使用 Intel 运行器避开 ARM64 队列拥堵。
+    runs-on: macos-15-intel
     steps:
       # macOS-15 Runner 使用 Node 20 版 checkout，避免 v6 的 action manifest 解析异常。
       - uses: actions/checkout@v4
